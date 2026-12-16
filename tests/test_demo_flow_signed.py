@@ -16,9 +16,11 @@ from __future__ import annotations
 import binascii
 import json
 import sys
+from types import SimpleNamespace
 
 import k8s_demo_flow as flow
 import pytest
+from proclib import Result
 
 from shared import ce, keyset
 from shared import signing as S
@@ -318,6 +320,91 @@ def test_the_signature_binds_the_PROMPT_not_just_the_envelope():
     assert not ok, "a swapped payload under a genuine signature must be refused"
     assert "does not verify" in why
 
+
+@pytest.mark.parametrize(
+    ("rc", "launched", "out", "err"),
+    [
+        (0, True, "", ""),  # kubectl succeeded, but the sentinel was not captured
+        (1, True, "", "kubectl could not capture pod output"),
+        (127, False, "", "not found"),  # kubectl never launched
+    ],
+)
+def test_forged_request_publish_result_does_not_skip_outcome_checks(
+    rc, launched, out, err, monkeypatch
+):
+    """Publish diagnostics must not short-circuit the forged-request outcome checks."""
+    class _Kubectl:
+        corr = ""
+
+        def get(self, *_args, **_kwargs):
+            return {
+                "data": {
+                    "ER_REQUIRE_SIGNATURE": "true",
+                    "KAFKA_BOOTSTRAP": "broker:9092",
+                    "REQUEST_TOPIC": "kev1-requests",
+                }
+            }
+
+        def call(self, argv, **_kwargs):
+            script = argv[-1]
+            self.corr = script.split("CORR = ", 1)[1].splitlines()[0].strip().strip("'")
+            return Result(tuple(argv), rc, out, err, 0.01, launched=launched)
+
+        def logs(self, *_args, **_kwargs):
+            return f"rejecting unsigned/badly-signed request corr={self.corr}"
+
+    class _Checks:
+        def __init__(self):
+            self.messages = []
+            self.assertions = []
+            self.run_results = []
+
+        def log(self, message):
+            self.messages.append(message)
+
+        def expect(self, ok, message, detail=""):
+            self.assertions.append((ok, message, detail))
+            return ok
+
+        def expect_run(self, result, description):
+            self.run_results.append((result, description))
+
+        def fail(self, message, detail=""):
+            self.assertions.append((False, message, detail))
+            return False
+
+    stage = flow.Flow.__new__(flow.Flow)
+    stage.k = _Kubectl()
+    stage.c = _Checks()
+    stage.ns = "kev1"
+    stage.base = "http://runner"
+    stage.args = SimpleNamespace(registry="registry", tag="local1")
+    stage.wait_for_zero = lambda *_args, **_kwargs: True
+
+    monkeypatch.setattr(
+        flow,
+        "wait_for",
+        lambda predicate, **_kwargs: SimpleNamespace(elapsed_s=0.01)
+        if predicate()
+        else None,
+    )
+    monkeypatch.setattr(
+        flow.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: SimpleNamespace(read=lambda: b""),
+    )
+
+    stage.assert_forged_request_refused()
+
+    assert len(stage.c.run_results) == 1
+    result, description = stage.c.run_results[0]
+    assert result.rc == rc
+    assert result.launched is launched
+    assert "attempted to publish one unsigned request" in description
+    assert len(stage.c.assertions) == 4
+    assert all(ok for ok, _message, _detail in stage.c.assertions)
+    expected = (out + err).strip() or "(no output captured)"
+    assert any(expected in line for line in stage.c.messages)
 
 class _RequireCfg:
     """The attributes `verify_request` reads. A real `eventrunner.config.Cfg` would do,
