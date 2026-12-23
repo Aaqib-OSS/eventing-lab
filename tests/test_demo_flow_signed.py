@@ -359,6 +359,9 @@ def test_forged_request_publish_result_does_not_skip_outcome_checks(
             self.assertions = []
             self.run_results = []
 
+        def section(self, title):
+            self.messages.append(title)
+
         def log(self, message):
             self.messages.append(message)
 
